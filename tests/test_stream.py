@@ -44,7 +44,7 @@ def test_on_samples_sanitizes_nans():
     src = _src()
     bad = np.array([1 + 1j, np.nan + 0j, 2 + 0j], dtype=np.complex64)
     src._on_samples(bad, quality=None)
-    got = src._q.get_nowait()
+    got, _start = src._q.get_nowait()
     assert np.isfinite(got).all()
 
 
@@ -76,7 +76,7 @@ def test_frame_utc_uses_rtp_anchor(monkeypatch):
     utc0 = src._frame_utc(0)
     assert utc0 == datetime.fromtimestamp(fixed, tz=timezone.utc)
     # Frame 2 projects forward by 2 frames of samples (n_samples/sample_rate).
-    utc2 = src._frame_utc(2)
+    utc2 = src._frame_utc(2 * src.n_samples)
     dt = 2 * (src.n_samples / src.sample_rate_hz)
     assert abs((utc2 - utc0).total_seconds() - dt) < 1e-6
 
@@ -128,7 +128,7 @@ def test_radiod_source_keeps_the_anchor_it_pins(monkeypatch):
     assert a.rtp_referenced is True
     assert a.offset_ns is None                     # no authority -> not applied
     # Later frames project from the same anchor; it does not move.
-    src._frame_utc(3)
+    src._frame_utc(3 * src.n_samples)
     assert src.anchor is a
 
 

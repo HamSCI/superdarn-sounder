@@ -158,7 +158,13 @@ class RadiodIQSource:
         # live radiod.  None = persistent (long-running daemon refreshes it).
         self.lifetime_frames = lifetime_frames
         self._authority = authority_reader
+        # (block, number of its first sample).  A block dropped on a full queue
+        # still advances the count, so later frames keep their own times.
         self._q: "queue.Queue" = queue.Queue(maxsize=64)
+        self._pos = 0
+        self.dropped_samples = 0
+        self._buf = np.empty(0, dtype=np.complex64)
+        self._buf_start = 0
         self._control = None
         self._stream = None
         self._stop = False
@@ -184,10 +190,26 @@ class RadiodIQSource:
                 self._anchor_first_rtp = int(first_rtp)
         arr = np.asarray(samples, dtype=np.complex64)
         arr = np.nan_to_num(arr, copy=False)
+        start, self._pos = self._pos, self._pos + arr.size
         try:
-            self._q.put_nowait(arr)
+            self._q.put_nowait((arr, start))
         except queue.Full:
-            logger.warning("sample queue full — dropping a block")
+            self.dropped_samples += arr.size
+            logger.warning("sample queue full — dropped %d samples (%d since "
+                           "start); later frames keep their times",
+                           arr.size, self.dropped_samples)
+
+    def _assemble(self, block: np.ndarray, start: int) -> Iterator[tuple[np.ndarray, int]]:
+        """Whole frames and the number of each one's first sample.  A frame
+        never joins samples from both sides of a dropped block."""
+        if start != self._buf_start + self._buf.size:
+            self._buf, self._buf_start = np.empty(0, dtype=np.complex64), start
+        self._buf = np.concatenate([self._buf, block])
+        while self._buf.size >= self.n_samples:
+            frame, first = self._buf[: self.n_samples], self._buf_start
+            self._buf = self._buf[self.n_samples:]
+            self._buf_start += self.n_samples
+            yield frame, first
 
     def __iter__(self) -> Iterator[tuple[np.ndarray, datetime]]:
         from ka9q.control import RadiodControl
@@ -213,31 +235,23 @@ class RadiodIQSource:
         self._stream = RadiodStream(info, on_samples=self._on_samples)
         self._stream.start()
 
-        buf = np.empty(0, dtype=np.complex64)
-        produced = 0
         while not self._stop:
             try:
-                block = self._q.get(timeout=2.0)
+                block, start = self._q.get(timeout=2.0)
             except queue.Empty:
                 continue
-            buf = np.concatenate([buf, block])
-            while buf.size >= self.n_samples:
-                frame = buf[: self.n_samples]
-                buf = buf[self.n_samples:]
-                utc = self._frame_utc(produced)
-                produced += 1
-                yield frame, utc
+            for frame, first in self._assemble(block, start):
+                yield frame, self._frame_utc(first)
 
-    def _frame_utc(self, frame_index: int) -> datetime:
-        """Anchor the first frame's UTC off the RTP counter, then project by
-        sample count.
+    def _frame_utc(self, first_sample: int) -> datetime:
+        """Anchor sample 0's UTC off the RTP counter, then project by sample
+        count.
 
         The anchor is the first packet's RTP timestamp mapped to UTC via
         ``acquire_anchor_utc`` (radiod's GPSDO-disciplined RTP counter +
         hf-timestd's §18 authority offset) — the RTP-reference invariant,
         matching codar/hf-tec/psk.  It falls back to the host wall clock only
-        when the RTP timestamp / channel_info are unavailable.  Subsequent
-        frames project forward by sample count, which is unchanged."""
+        when the RTP timestamp / channel_info are unavailable."""
         if self._anchor_utc is None:
             from ka9q import rtp_to_utc
             from hamsci_dsp.timing import acquire_anchor_utc, AuthorityReader
@@ -249,8 +263,8 @@ class RadiodIQSource:
                 channel_info=self._channel_info,
                 rtp_to_utc=rtp_to_utc,
                 authority_reader=self._authority,
-                # The anchor names the first delivered sample, so frame 0 (and
-                # the per-frame projection below) starts there — no back-offset.
+                # The anchor names the first delivered sample, and the
+                # projection below counts from it — no back-offset.
                 samples_behind=0,
                 sample_rate=int(self.sample_rate_hz),
             )
@@ -260,9 +274,8 @@ class RadiodIQSource:
                 "frame UTC anchor: source=%s offset=%.9fs rtp_referenced=%s",
                 a.source, a.offset_seconds, a.rtp_referenced,
             )
-        frame_dt = frame_index * (self.n_samples / self.sample_rate_hz)
         from datetime import timedelta
-        return self._anchor_utc + timedelta(seconds=frame_dt)
+        return self._anchor_utc + timedelta(seconds=first_sample / self.sample_rate_hz)
 
     @property
     def anchor(self) -> Optional[AnchorUTC]:
